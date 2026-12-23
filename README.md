@@ -24,16 +24,16 @@ DoF Test は、カメラの各種設定から**被写界深度（DoF）**をリ�
 |---------|--------|
 | 1インチ | 13.2 × 8.8 mm |
 | マイクロフォーサーズ | 17.3 × 13.0 mm |
-| APS-C | 23.6 × 15.6 mm |
-| Canon APS-C | 22.2 × 14.8 mm |
+| APS-C | 23.6 × 15.7 mm |
+| Canon APS-C | 22.3 × 14.9 mm |
 | フルフレーム | 36.0 × 24.0 mm |
-| 大判 | 56.0 × 41.5 mm |
+| ラージフォーマット | 44.0 × 33.0 mm |
 
 ### パラメータ調整
 - 焦点距離: 1〜135mm（スライダー）
 - 絞り: f/1.0〜f/32（11段階）
-- 撮影距離: 0.1m〜超焦点距離（スライダー）
-- 画素数: 自由入力
+- 撮影距離: 0.1m〜超焦点距離（スライダー、0.1m 刻み）。焦点距離より近い値は「焦点距離 + 1mm」として計算し、表示もその値を使う
+- 画素数: 自由入力（0.1 MP 以上）
 
 ### インタラクティブ可視化
 - Canvas ベースの DoF ダイアグラム
@@ -42,15 +42,16 @@ DoF Test は、カメラの各種設定から**被写界深度（DoF）**をリ�
 
 ### プリセット管理
 - 任意の名前でセッションを保存・ロード・削除
-- 最新 5 件を一覧表示
+- 保存したものを新しい順にすべて一覧表示
 - SharedPreferences + JSON で永続化
+- 読めない 1 件があってもその 1 件だけを飛ばし、元のデータは `saved_presets_unreadable_backup` に退避する
 
 ### 多言語対応 / Language Support
 - 日本語（デフォルト）・英語
-- アプリ内の言語切替ボタンで即時反映
+- アプリ内の言語切替ボタンで即時反映（Android 12 以下でも再起動後に保持）
 
 ### セッション復元
-- アプリ再起動時に前回の設定を自動復元
+- アプリ再起動時に前回の設定を自動復元（画素数の欄が不正な間も他の項目は保存し、画素数は最後に有効だった値を使う）
 
 ---
 
@@ -70,7 +71,7 @@ DoF Test は、カメラの各種設定から**被写界深度（DoF）**をリ�
 | 最小 SDK | API 24 (Android 7.0) |
 | ターゲット SDK | API 36 (Android 15) |
 | ビルド | Gradle KTS / AGP 9.2.1 |
-| テスト | JUnit 4 |
+| テスト | JUnit 4（JVM 単体テストに org.json） |
 
 **主な依存ライブラリ:**
 - `androidx.compose (BOM 2024.09.00)` — UI 全般
@@ -84,7 +85,7 @@ DoF Test は、カメラの各種設定から**被写界深度（DoF）**をリ�
 
 ```
 com.uniuyuni.doftest/
-├── MainActivity.kt          # アプリ全体（UI + ロジック、約1,300行）
+├── MainActivity.kt          # アプリ全体（UI + ロジック、約1,350行）
 └── ui/theme/
     ├── Color.kt
     ├── Theme.kt             # Material You ダイナミックテーマ
@@ -142,16 +143,20 @@ cd DoFtest
 
 ## テスト / Tests
 
-`DofCalculatorTest.kt` に 6 つのユニットテストを実装:
+`DofCalculatorTest.kt` に 10 のユニットテストを実装（`./gradlew testDebugUnitTest`。JDK はシステムに無ければ Android Studio 同梱の `/Applications/Android Studio.app/Contents/jbr/Contents/Home` を `JAVA_HOME` に指定）:
 
 | テスト | 内容 |
 |--------|------|
-| `closeFocusFiniteRange` | 近距離での有限範囲を検証 |
-| `nikon58mmF14At1m` | Nikon 58mm f/1.4 @ 1m リファレンス値との一致 |
-| `zeiss29mmF152At1m` | Zeiss 29mm f/1.52 @ 1m リファレンス値との一致 |
-| `printModeConsistency` | プリントモードがセンサー非依存であることを確認 |
-| `pixelModeSensorDependency` | ピクセルモードがセンサー依存であることを確認 |
-| `airyDiskPreference` | CoC より大きい場合エアリーディスクが採用されることを確認 |
+| `calculate_returnsFiniteRangeForCloseSubject` | 近距離での有限範囲を検証 |
+| `calculate_matchesNikon58mmDepthOfFieldTable` | Nikon 58mm f/1.4 @ 1m リファレンス値との一致 |
+| `calculate_matchesZeiss29mmDepthOfFieldTable` | Zeiss 29mm f/1.52 @ 1m リファレンス値との一致 |
+| `calculate_usesFixedDistanceScaleCocForPrintModeAcrossSensors` | プリントモードがセンサー非依存であることを確認 |
+| `calculate_keepsPixelModeSensorDependent` | ピクセルモードがセンサー依存であることを確認 |
+| `calculate_prefersAiryDiskWhenLargerThanDistanceScaleCoc` | CoC より大きい場合エアリーディスクが採用されることを確認 |
+| `calculate_depthsUseClampedSubjectDistanceWhenCloserThanFocalLength` | 焦点距離より近い撮影距離で、前後の深度が計算に使った距離から出ることを確認 |
+| `formatMegapixelsInput_usesDotRegardlessOfDefaultLocale` | 小数点がカンマの言語でも入力欄へ戻す値が `.` になることを確認 |
+| `parseMegapixels_rejectsValuesBelowMinimum` | 0.1 MP 未満を入力エラーにすることを確認 |
+| `parsePresets_roundTripsAndSkipsOnlyUnreadableItems` | プリセットの保存→読込と、壊れた 1 件だけを飛ばすことを確認 |
 
 ---
 
@@ -160,7 +165,7 @@ cd DoFtest
 | 項目 | 値 |
 |------|----|
 | パッケージ名 | `com.uniuyuni.doftest` |
-| バージョン | 1.6 (versionCode: 5) |
+| バージョン | 1.7 (versionCode: 6) |
 | ライセンス | — |
 
 ---

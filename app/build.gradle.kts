@@ -15,8 +15,8 @@ android {
         applicationId = "com.uniuyuni.doftest"
         minSdk = 24
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.6"
+        versionCode = 6
+        versionName = "1.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -52,6 +52,8 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.appcompat:appcompat:1.6.1")
     testImplementation(libs.junit)
+    // JVM 単体テストでは android.jar の org.json が空の stub なので、本物を入れる
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

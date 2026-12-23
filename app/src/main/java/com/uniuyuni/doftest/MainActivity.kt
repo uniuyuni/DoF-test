@@ -80,8 +80,11 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.unit.dp
 import androidx.core.os.LocaleListCompat
 import com.uniuyuni.doftest.ui.theme.DoFTestTheme
+import android.util.Log
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.round
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -108,17 +111,19 @@ data class SensorFormat(
 data class DofResult(
     val cocMm: Double,
     val hyperfocalMm: Double,
+    // 計算に実際に使った撮影距離 (焦点距離 + 1mm 以上に引き上げ済み)
+    val subjectDistanceMm: Double,
     val nearLimitMm: Double,
     val farLimitMm: Double?,
 ) {
     val totalDepthMm: Double?
         get() = farLimitMm?.minus(nearLimitMm)
 
-    fun frontDepthMm(subjectDistanceMm: Double): Double =
-        (subjectDistanceMm - nearLimitMm).coerceAtLeast(0.0)
+    val frontDepthMm: Double
+        get() = (subjectDistanceMm - nearLimitMm).coerceAtLeast(0.0)
 
-    fun backDepthMm(subjectDistanceMm: Double): Double? =
-        farLimitMm?.minus(subjectDistanceMm)?.coerceAtLeast(0.0)
+    val backDepthMm: Double?
+        get() = farLimitMm?.minus(subjectDistanceMm)?.coerceAtLeast(0.0)
 }
 
 data class DofPreset(
@@ -189,6 +194,7 @@ object DofCalculator {
         return DofResult(
             cocMm = cocMm,
             hyperfocalMm = hyperfocalMm,
+            subjectDistanceMm = subjectDistanceMm,
             nearLimitMm = nearLimitMm,
             farLimitMm = farLimitMm,
         )
@@ -244,52 +250,23 @@ private class PresetRepository(context: Context) {
         context.getSharedPreferences("dof_presets", Context.MODE_PRIVATE)
 
     fun loadPresets(): List<DofPreset> {
-        val raw = sharedPreferences.getString(KEY_PRESETS, "[]") ?: "[]"
-        return runCatching {
-            val jsonArray = JSONArray(raw)
-            buildList {
-                for (index in 0 until jsonArray.length()) {
-                    val item = jsonArray.getJSONObject(index)
-                    add(
-                        DofPreset(
-                            id = item.getLong("id"),
-                            name = item.getString("name"),
-                            sensorLabel = item.getString("sensorLabel"),
-                            megapixels = item.getDouble("megapixels"),
-                            focalLengthMm = item.getInt("focalLengthMm"),
-                            aperture = item.getDouble("aperture"),
-                            subjectDistanceM = item.getDouble("subjectDistanceM"),
-                            cocModeName = item.optString("cocModeName", CocMode.PRINT.name),
-                            considerAiryDisk = item.optBoolean("considerAiryDisk", false),
-                        )
-                    )
-                }
-            }
-        }.getOrDefault(emptyList())
+        val raw = sharedPreferences.getString(KEY_PRESETS, null) ?: return emptyList()
+        val parsed = parsePresets(raw)
+        if (parsed.droppedCount > 0) {
+            // 読めなかった分は次の保存で上書きされるので、元の文字列を退避しておく
+            Log.w(TAG, "Dropped ${parsed.droppedCount} unreadable preset(s); raw kept in $KEY_PRESETS_BACKUP")
+            sharedPreferences.edit().putString(KEY_PRESETS_BACKUP, raw).apply()
+        }
+        return parsed.presets
     }
 
     fun savePreset(presets: List<DofPreset>) {
-        val jsonArray = JSONArray()
-        presets.distinctBy { it.id }.sortedByDescending { it.id }.forEach { item ->
-            jsonArray.put(
-                JSONObject()
-                    .put("id", item.id)
-                    .put("name", item.name)
-                    .put("sensorLabel", item.sensorLabel)
-                    .put("megapixels", item.megapixels)
-                    .put("focalLengthMm", item.focalLengthMm)
-                    .put("aperture", item.aperture)
-                    .put("subjectDistanceM", item.subjectDistanceM)
-                    .put("cocModeName", item.cocModeName)
-                    .put("considerAiryDisk", item.considerAiryDisk)
-            )
-        }
-        sharedPreferences.edit().putString(KEY_PRESETS, jsonArray.toString()).apply()
+        sharedPreferences.edit().putString(KEY_PRESETS, presetsToJson(presets)).apply()
     }
 
     fun loadSessionState(): DofSessionState? {
         val raw = sharedPreferences.getString(KEY_SESSION_STATE, null) ?: return null
-        return runCatching {
+        return try {
             val item = JSONObject(raw)
             DofSessionState(
                 sensorLabel = item.getString("sensorLabel"),
@@ -301,7 +278,10 @@ private class PresetRepository(context: Context) {
                 considerAiryDisk = item.optBoolean("considerAiryDisk", false),
                 detailsExpanded = item.optBoolean("detailsExpanded", false),
             )
-        }.getOrNull()
+        } catch (e: JSONException) {
+            Log.w(TAG, "Ignoring unreadable session state", e)
+            null
+        }
     }
 
     fun saveSessionState(state: DofSessionState) {
@@ -318,9 +298,62 @@ private class PresetRepository(context: Context) {
     }
 
     companion object {
+        private const val TAG = "PresetRepository"
         private const val KEY_PRESETS = "saved_presets"
+        private const val KEY_PRESETS_BACKUP = "saved_presets_unreadable_backup"
         private const val KEY_SESSION_STATE = "session_state"
     }
+}
+
+internal class PresetParseResult(val presets: List<DofPreset>, val droppedCount: Int)
+
+/** 1 件ずつ読み、読めない要素だけを飛ばす。配列そのものが読めなければ全体を 1 件の脱落と数える。 */
+internal fun parsePresets(raw: String): PresetParseResult {
+    val jsonArray = try {
+        JSONArray(raw)
+    } catch (e: JSONException) {
+        return PresetParseResult(emptyList(), droppedCount = 1)
+    }
+    val presets = mutableListOf<DofPreset>()
+    var dropped = 0
+    for (index in 0 until jsonArray.length()) {
+        try {
+            val item = jsonArray.getJSONObject(index)
+            presets += DofPreset(
+                id = item.getLong("id"),
+                name = item.getString("name"),
+                sensorLabel = item.getString("sensorLabel"),
+                megapixels = item.getDouble("megapixels"),
+                focalLengthMm = item.getInt("focalLengthMm"),
+                aperture = item.getDouble("aperture"),
+                subjectDistanceM = item.getDouble("subjectDistanceM"),
+                cocModeName = item.optString("cocModeName", CocMode.PRINT.name),
+                considerAiryDisk = item.optBoolean("considerAiryDisk", false),
+            )
+        } catch (e: JSONException) {
+            dropped++
+        }
+    }
+    return PresetParseResult(presets, dropped)
+}
+
+internal fun presetsToJson(presets: List<DofPreset>): String {
+    val jsonArray = JSONArray()
+    presets.distinctBy { it.id }.sortedByDescending { it.id }.forEach { item ->
+        jsonArray.put(
+            JSONObject()
+                .put("id", item.id)
+                .put("name", item.name)
+                .put("sensorLabel", item.sensorLabel)
+                .put("megapixels", item.megapixels)
+                .put("focalLengthMm", item.focalLengthMm)
+                .put("aperture", item.aperture)
+                .put("subjectDistanceM", item.subjectDistanceM)
+                .put("cocModeName", item.cocModeName)
+                .put("considerAiryDisk", item.considerAiryDisk)
+        )
+    }
+    return jsonArray.toString()
 }
 
 private val sensorFormats = listOf(
@@ -333,6 +366,21 @@ private val sensorFormats = listOf(
 )
 
 private val apertureStops = listOf(1.0, 1.4, 2.0, 2.8, 4.0, 5.6, 8.0, 11.0, 16.0, 22.0, 32.0)
+
+// 読み込んだ値が一覧にないときの既定 (セッション復元とプリセットで共通)
+private const val DEFAULT_SENSOR_INDEX = 4 // フルフレーム
+private val DEFAULT_APERTURE_INDEX = apertureStops.indexOf(4.0)
+private const val MIN_MEGAPIXELS = 0.1
+private const val MIN_SUBJECT_DISTANCE_M = 0.1f
+
+private fun sensorIndexFromKey(key: String): Int =
+    sensorFormats.indexOfFirst { it.key == key }.takeIf { it >= 0 } ?: DEFAULT_SENSOR_INDEX
+
+private fun apertureIndexFromValue(aperture: Double): Int =
+    apertureStops.indexOfFirst { it == aperture }.takeIf { it >= 0 } ?: DEFAULT_APERTURE_INDEX
+
+internal fun parseMegapixels(input: String): Double? =
+    input.toDoubleOrNull()?.takeIf { it >= MIN_MEGAPIXELS }
 
 private fun cocModeFromName(name: String): CocMode =
     CocMode.entries.firstOrNull { it.name == name } ?: CocMode.PRINT
@@ -349,11 +397,7 @@ fun DofCalculatorApp() {
     val savedSession = remember(repository) { repository.loadSessionState() }
 
     var sensorIndex by rememberSaveable {
-        mutableStateOf(
-            savedSession?.let { state ->
-                sensorFormats.indexOfFirst { it.key == state.sensorLabel }.takeIf { it >= 0 } ?: 4
-            } ?: 4
-        )
+        mutableStateOf(savedSession?.let { sensorIndexFromKey(it.sensorLabel) } ?: DEFAULT_SENSOR_INDEX)
     }
     var megapixelsInput by rememberSaveable {
         mutableStateOf(savedSession?.megapixels?.let(::formatMegapixelsInput) ?: "24")
@@ -362,12 +406,7 @@ fun DofCalculatorApp() {
         mutableStateOf(savedSession?.focalLengthMm?.toFloat() ?: 50f)
     }
     var apertureIndex by rememberSaveable {
-        mutableStateOf(
-            savedSession?.let { state ->
-                apertureStops.indexOfFirst { it == state.aperture }.takeIf { it >= 0 }
-                    ?: apertureStops.indexOf(4.0)
-            } ?: apertureStops.indexOf(4.0)
-        )
+        mutableStateOf(savedSession?.let { apertureIndexFromValue(it.aperture) } ?: DEFAULT_APERTURE_INDEX)
     }
     var subjectDistanceM by rememberSaveable {
         mutableStateOf(savedSession?.subjectDistanceM?.toFloat() ?: 0.5f)
@@ -379,11 +418,13 @@ fun DofCalculatorApp() {
     var detailsExpanded by rememberSaveable { mutableStateOf(savedSession?.detailsExpanded ?: false) }
     var isSubjectDragActive by remember { mutableStateOf(false) }
     var languageMenuExpanded by remember { mutableStateOf(false) }
+    // 画素数の欄が不正な間も他の項目を保存できるよう、最後に有効だった値を持つ
+    var lastValidMegapixels by rememberSaveable { mutableStateOf(savedSession?.megapixels ?: 24.0) }
 
     val sensorFormat = sensorFormats[sensorIndex]
     val aperture = apertureStops[apertureIndex]
     val cocMode = remember(cocModeName) { cocModeFromName(cocModeName) }
-    val megapixels = megapixelsInput.toDoubleOrNull()?.coerceAtLeast(0.1)
+    val megapixels = parseMegapixels(megapixelsInput)
     val rawResult = megapixels?.let {
         DofCalculator.calculate(
             sensorFormat = sensorFormat,
@@ -431,11 +472,11 @@ fun DofCalculatorApp() {
         considerAiryDisk,
         detailsExpanded,
     ) {
-        val megapixelsValue = megapixelsInput.toDoubleOrNull() ?: return@LaunchedEffect
+        megapixels?.let { lastValidMegapixels = it }
         repository.saveSessionState(
             DofSessionState(
                 sensorLabel = sensorFormats[sensorIndex].key,
-                megapixels = megapixelsValue,
+                megapixels = lastValidMegapixels,
                 focalLengthMm = focalLengthMm.toInt(),
                 aperture = apertureStops[apertureIndex],
                 subjectDistanceM = subjectDistanceM.toDouble(),
@@ -532,7 +573,6 @@ fun DofCalculatorApp() {
 
             result?.let {
                 VisualizationCard(
-                    subjectDistanceM = effectiveSubjectDistanceM,
                     subjectDistanceMaxM = subjectDistanceMaxM,
                     onSubjectDistanceChange = { subjectDistanceM = it.toFloat() },
                     onSubjectDragActiveChange = { isSubjectDragActive = it },
@@ -543,7 +583,6 @@ fun DofCalculatorApp() {
 
             SummaryCard(
                 sensorFormat = sensorFormat,
-                subjectDistanceM = effectiveSubjectDistanceM,
                 megapixels = megapixels,
                 result = result,
             )
@@ -573,13 +612,10 @@ fun DofCalculatorApp() {
                     presetName = ""
                 },
                 onPresetSelected = { preset ->
-                    val presetSensorIndex = sensorFormats.indexOfFirst { it.key == preset.sensorLabel }
-                    if (presetSensorIndex >= 0) {
-                        sensorIndex = presetSensorIndex
-                    }
+                    sensorIndex = sensorIndexFromKey(preset.sensorLabel)
                     megapixelsInput = formatMegapixelsInput(preset.megapixels)
                     focalLengthMm = preset.focalLengthMm.toFloat()
-                    apertureIndex = apertureStops.indexOfFirst { it == preset.aperture }.takeIf { it >= 0 } ?: 0
+                    apertureIndex = apertureIndexFromValue(preset.aperture)
                     subjectDistanceM = preset.subjectDistanceM.toFloat()
                     cocModeName = preset.cocModeName
                     considerAiryDisk = preset.considerAiryDisk
@@ -596,11 +632,9 @@ fun DofCalculatorApp() {
 @Composable
 private fun SummaryCard(
     sensorFormat: SensorFormat,
-    subjectDistanceM: Double,
     megapixels: Double?,
     result: DofResult?,
 ) {
-    val subjectDistanceMm = subjectDistanceM * 1000.0
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
         shape = RoundedCornerShape(24.dp),
@@ -620,12 +654,12 @@ private fun SummaryCard(
             MetricRow(stringResource(R.string.metric_hyperfocal), result?.let { formatDistance(it.hyperfocalMm) } ?: "-")
             MetricRow(
                 stringResource(R.string.metric_near_depth),
-                result?.let { formatDistance(it.frontDepthMm(subjectDistanceMm)) } ?: "-",
+                result?.let { formatDistance(it.frontDepthMm) } ?: "-",
             )
             MetricRow(
                 stringResource(R.string.metric_far_depth),
                 result?.let {
-                    it.backDepthMm(subjectDistanceMm)?.let(::formatDistance) ?: "∞"
+                    it.backDepthMm?.let(::formatDistance) ?: "∞"
                 } ?: "-",
             )
             MetricRow(
@@ -799,8 +833,9 @@ private fun InputCard(
                 label = stringResource(R.string.subject_distance_label),
                 valueLabel = "${formatNumber(subjectDistanceM.toDouble(), if (subjectDistanceM == subjectDistanceMaxM) 2 else 1)} m",
                 value = subjectDistanceM,
-                valueRange = 0.1f..subjectDistanceMaxM,
-                steps = (((subjectDistanceMaxM - 0.1f) * 10f).toInt() - 1).coerceAtLeast(0),
+                valueRange = MIN_SUBJECT_DISTANCE_M..subjectDistanceMaxM,
+                // 目盛りは付けない (超焦点距離に比例して数が膨らむ)。0.1m 刻みは snapToSubjectDistance が保つ
+                steps = 0,
                 onValueChange = { onSubjectDistanceChange(it.snapToSubjectDistance(subjectDistanceMaxM)) },
             )
         }
@@ -840,7 +875,6 @@ private fun SliderField(
 
 @Composable
 private fun VisualizationCard(
-    subjectDistanceM: Double,
     subjectDistanceMaxM: Float,
     onSubjectDistanceChange: (Double) -> Unit,
     onSubjectDragActiveChange: (Boolean) -> Unit,
@@ -867,7 +901,6 @@ private fun VisualizationCard(
                     .padding(12.dp),
             ) {
                 DofDiagram(
-                    subjectDistanceM = subjectDistanceM,
                     subjectDistanceMaxM = subjectDistanceMaxM,
                     onSubjectDistanceChange = onSubjectDistanceChange,
                     onSubjectDragActiveChange = onSubjectDragActiveChange,
@@ -890,14 +923,13 @@ private fun VisualizationCard(
 @Composable
 @OptIn(ExperimentalComposeUiApi::class)
 private fun DofDiagram(
-    subjectDistanceM: Double,
     subjectDistanceMaxM: Float,
     onSubjectDistanceChange: (Double) -> Unit,
     onSubjectDragActiveChange: (Boolean) -> Unit,
     focalLengthMm: Double,
     result: DofResult,
 ) {
-    val subjectDistanceMm = subjectDistanceM * 1000.0
+    val subjectDistanceMm = result.subjectDistanceMm
     val isAtHyperfocal = result.farLimitMm == null
     val hyperfocalDisplayInfo = buildHyperfocalDisplayInfo(result, focalLengthMm)
     val displayFocusMm = if (isAtHyperfocal) result.hyperfocalMm else subjectDistanceMm
@@ -1199,7 +1231,7 @@ private fun PresetCard(
             }
             if (presets.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    presets.take(5).forEach { preset ->
+                    presets.forEach { preset ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1214,7 +1246,7 @@ private fun PresetCard(
                                     fontWeight = FontWeight.Medium,
                                 )
                                 Text(
-                                    text = "${stringResource(sensorFormats.firstOrNull { it.key == preset.sensorLabel }?.labelRes ?: R.string.sensor_fullframe)} / ${preset.focalLengthMm}mm / F${formatAperture(preset.aperture)} / ${formatNumber(preset.subjectDistanceM, 1)}m",
+                                    text = "${stringResource(sensorFormats[sensorIndexFromKey(preset.sensorLabel)].labelRes)} / ${preset.focalLengthMm}mm / F${formatAperture(preset.aperture)} / ${formatNumber(preset.subjectDistanceM, 1)}m",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1260,8 +1292,9 @@ private fun formatDistance(distanceMm: Double): String {
     }
 }
 
-private fun formatMegapixelsInput(megapixels: Double): String {
-    val rounded = String.format("%.1f", megapixels)
+internal fun formatMegapixelsInput(megapixels: Double): String {
+    // 入力欄へ戻す値なので、端末の言語によらず小数点は '.' にする
+    val rounded = String.format(Locale.ROOT, "%.1f", megapixels)
     return if (rounded.endsWith(".0")) rounded.dropLast(2) else rounded
 }
 
@@ -1284,7 +1317,7 @@ private fun Float.snapToSubjectDistance(maxValue: Float): Float {
     return if (this >= maxValue - edgeThreshold) {
         maxValue
     } else {
-        roundToTenth()
+        roundToTenth().coerceAtLeast(MIN_SUBJECT_DISTANCE_M)
     }
 }
 

@@ -46,4 +46,5 @@
     <string name="label_far">Far</string>
     <string name="label_dof">DoF</string>
     <string name="label_hyperfocal">Hyperfocal</string>
+    <string name="language_select">Select language</string>
 </resources>
