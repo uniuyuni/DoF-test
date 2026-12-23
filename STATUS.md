@@ -29,21 +29,19 @@ PR review toolkit (code-reviewer / silent-failure-hunter / pr-test-analyzer) で
 - ponytail-review: 直すべき問題なし (Ship)
 - 未確認: 実機・エミュレータでの画面操作はしていない (#5 の API 32 以下での言語保持、#7 のスライダーの操作感)。「最後に有効だった画素数」を保存する Compose 側の処理にはテストがない
 
-## 整理 (未実施・ユーザーの承認待ち)
+## 整理 (2026-12-23 実施)
 
-候補 (消すと空く量は clone-du で測定):
+ユーザーの承認を得て、次を `~/.Trash/DoFtest_cleanup_20261223/` へ移した (完全削除はしていない)。ゴミ箱を空にすると約 212 MB 以上空く (clone-du で測定)。
 
 | パス | 量 | 区分 |
 |---|---|---|
-| `app/build` | 約 141 MB | 作り直せる (Gradle のビルド結果) |
-| `.gradle` | 1.2 MB | 作り直せる |
+| `app/build` | 約 209 MB 以上 (リリース版ビルド分で点検時の 141 MB から増えた) | 作り直せる (Gradle のビルド結果) |
+| `.gradle` | 2.4 MB | 作り直せる |
 | `.kotlin` | 0 B | 不要 (空) |
-| `.idea` | 160 KB | 残す (Android Studio の実行構成など) |
-| `local.properties` | 1 KB 未満 | 残す (SDK の場所) |
 
-移すなら `~/.Trash/DoFtest_cleanup_20261223/` へ。`dist/` の APK は残す。プロジェクト外の `~/.gradle` (約 2.9 GB、他のプロジェクトと共有) は対象外。
+残したもの: `.idea` (Android Studio の実行構成など)、`local.properties` (SDK の場所)、`dist/DoFTest-1.7.apk`。プロジェクト外の `~/.gradle` (約 2.9 GB、他のプロジェクトと共有) は対象外。
+次にビルドすると `app/build` と `.gradle` はまた作られる。
 
 ## 次の作業
 
-- 整理候補をゴミ箱へ移すかの判断 (ユーザー)
-- push はユーザーの指示待ち
+- 特になし。点検・修正・整理は完了し、origin/main へ push 済み
